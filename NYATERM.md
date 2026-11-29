@@ -1,5 +1,25 @@
 # NyaTerm fork notes
 
+## Native child activity on Windows (2026-11-29)
+
+Observe keyboard, text, pointer and wheel messages destined for a registered
+GPUI window's child HWND before accelerator translation or native controls can
+consume them. Deliver only an activity kind through the platform callback; do
+not synthesize input, touch GPUI Entities, or change ActiveX/remote input routing.
+Deduplicate stationary child pointer motion. Reuse the existing process-owned
+window registry and message drains; no additional global hook is installed.
+
+Validation: `cargo +1.99.1 check -p gpui_windows --target x86_64-pc-windows-gnu`
+passed on Linux with MinGW. Windows Native RDP runtime validation remains needed.
+
+## Trackpad momentum is not activity (2026-11-29)
+
+Mark AppKit's post-gesture scroll momentum as `ScrollSource::Momentum`, preserving
+scroll delivery while excluding autonomous momentum from user-activity tracking.
+The activity classifier regression covers nonzero platform momentum as well as
+GPUI-generated touch momentum. Linux compilation and activity tests validate the
+shared classifier; AppKit behavior requires macOS runtime validation.
+
 ## Input activity observation (2026-11-29)
 
 Reason: NyaTerm #1390 counted selected business callbacks as activity, so terminal
