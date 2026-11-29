@@ -17,8 +17,9 @@ passed on Linux with MinGW. Windows Native RDP runtime validation remains needed
 Mark AppKit's post-gesture scroll momentum as `ScrollSource::Momentum`, preserving
 scroll delivery while excluding autonomous momentum from user-activity tracking.
 The activity classifier regression covers nonzero platform momentum as well as
-GPUI-generated touch momentum. Linux compilation and activity tests validate the
-shared classifier; AppKit behavior requires macOS runtime validation.
+GPUI-generated touch momentum. Final Linux x86_64 validation with Rust 1.99.1:
+`cargo test -p gpui --lib --features test-support --no-default-features` passed
+528 tests (two ignored). AppKit behavior requires macOS runtime validation.
 
 ## Input activity observation (2026-11-29)
 
