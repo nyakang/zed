@@ -1,5 +1,20 @@
 # NyaTerm fork notes
 
+## Input activity observation (2026-11-29)
+
+Reason: NyaTerm #1390 counted selected business callbacks as activity, so terminal
+mouse handlers that consumed events could leave the idle-lock deadline unchanged.
+Expose a passive, content-free `App::observe_input_activity` subscription before
+input propagation. Observe platform IME edits and paste separately from model
+changes and read-only IME queries. Deduplicate stationary motion, ignore generated
+touch momentum and pointer-lock lifecycle events, and never notify or repaint
+from the observer itself.
+
+Validation: Linux x86_64, Rust 1.99.1: all 527 GPUI library tests passed (two
+ignored) before the extra IME regression; the four focused activity tests then
+passed, including IME/paste versus model changes, consumed input, two windows,
+subscription disposal, and no redraw from notification.
+
 ## Upstream synchronization (2026-11-25)
 
 - Upstream base: `05c93905c57a70f4177a59281dd096ddcaf4a3fd` (zed-industries/zed, main).
