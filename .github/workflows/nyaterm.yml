@@ -22,6 +22,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  metal-lifecycle:
+    uses: ./.github/workflows/nyaterm-metal-lifecycle.yml
+    permissions:
+      contents: read
+
   gpui:
     name: gpui and the patched atlases
     runs-on: ubuntu-latest

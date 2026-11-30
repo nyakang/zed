@@ -1,6 +1,7 @@
 name: NyaTerm Metal lifecycle
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [fix/1252-metal-lifecycle]
