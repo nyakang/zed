@@ -15,13 +15,16 @@ mod native {
         App, AppContext, Application, AsyncApp, Bounds, Context, IntoElement, QuitMode, Render,
         Window, WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, px, size,
     };
-    use gpui_apple::display_link::{MetalFrameSource, metal_update_in_progress, test_support};
+    use gpui_apple::display_link::{
+        MetalFrameSource, defer_after_metal_update, metal_update_in_progress, test_support,
+    };
     use gpui_macos::MacPlatform;
     use objc2::{
-        msg_send,
+        MainThreadMarker, msg_send,
         rc::{Retained, Weak, autoreleasepool},
         runtime::AnyObject,
     };
+    use objc2_foundation::{NSDate, NSRunLoop};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
         cell::Cell,
@@ -163,11 +166,99 @@ mod native {
         }
     }
 
+    fn pump_native_until(description: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{description}: timeout");
+            autoreleasepool(|_| {
+                NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.005));
+            });
+        }
+    }
+
+    fn deferred_work_waits_for_the_outermost_update_without_polling() {
+        let main_thread = MainThreadMarker::new().expect("native fixture runs on the main thread");
+        let completed = Rc::new(Cell::new(0));
+        let before = test_support::observation().deferred_work_attempts;
+        assert_eq!(test_support::parked_work_count(), 0);
+        test_support::with_simulated_update(main_thread, || {
+            test_support::with_simulated_update(main_thread, || {
+                for _ in 0..2 {
+                    let completed = completed.clone();
+                    defer_after_metal_update(main_thread, move || {
+                        assert!(!metal_update_in_progress());
+                        completed.set(completed.get() + 1);
+                    });
+                }
+                pump_native_until("park work during a nested update", || {
+                    test_support::parked_work_count() == 2
+                });
+                assert_eq!(completed.get(), 0);
+                assert_eq!(
+                    test_support::observation().deferred_work_attempts,
+                    before + 2
+                );
+            });
+            // Exiting only the inner scope must not restart timers. Pump real
+            // native turns while the outer scope continues to block execution.
+            autoreleasepool(|_| {
+                NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.03));
+            });
+            assert_eq!(
+                test_support::observation().deferred_work_attempts,
+                before + 2
+            );
+            assert_eq!(test_support::parked_work_count(), 2);
+            assert_eq!(completed.get(), 0);
+        });
+        assert_eq!(
+            completed.get(),
+            0,
+            "scope exit must only schedule native work"
+        );
+        assert_eq!(test_support::parked_work_count(), 0);
+        pump_native_until("run work after the outermost update", || {
+            completed.get() == 2
+        });
+        assert_eq!(
+            test_support::observation().deferred_work_attempts,
+            before + 4
+        );
+
+        // Unwinding is caught entirely in Rust, never across an Objective-C
+        // method boundary. The same production guard must release parked work.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test_support::with_simulated_update(main_thread, || {
+                let completed = completed.clone();
+                defer_after_metal_update(main_thread, move || {
+                    assert!(!metal_update_in_progress());
+                    completed.set(completed.get() + 1);
+                });
+                pump_native_until("park work before unwinding", || {
+                    test_support::parked_work_count() == 1
+                });
+                panic!("exercise update-scope unwinding");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(completed.get(), 2);
+        assert_eq!(test_support::parked_work_count(), 0);
+        pump_native_until("run parked work after unwinding", || completed.get() == 3);
+        assert_eq!(
+            test_support::observation().deferred_work_attempts,
+            before + 6
+        );
+        println!(
+            "Native Metal deferral: nested loops park work without polling; unwind resumes it"
+        );
+    }
+
     pub fn run() {
         if !MetalFrameSource::is_available() {
             eprintln!("CAMetalDisplayLink unavailable; validation requires macOS 14+");
             std::process::exit(77);
         }
+        deferred_work_waits_for_the_outermost_update_without_polling();
         let completed = Rc::new(Cell::new(false));
         let passed = completed.clone();
         Application::with_platform(Rc::new(MacPlatform::new(false)))

@@ -18,6 +18,7 @@ thread_local! {
     // window from an update is just as unsafe as invalidating the current link.
     static UPDATE_DEPTH: Cell<usize> = const { Cell::new(0) };
     static RETIRED_LINKS: RefCell<Vec<Retained<CAMetalDisplayLink>>> = const { RefCell::new(Vec::new()) };
+    static PARKED_WORK: RefCell<Vec<Retained<DeferredMetalWork>>> = const { RefCell::new(Vec::new()) };
 }
 
 struct MetalUpdateGuard;
@@ -31,7 +32,18 @@ impl MetalUpdateGuard {
 
 impl Drop for MetalUpdateGuard {
     fn drop(&mut self) {
-        UPDATE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        let outermost = UPDATE_DEPTH.with(|depth| {
+            depth.set(depth.get() - 1);
+            depth.get() == 0
+        });
+        if outermost {
+            let parked = PARKED_WORK.with(|work| std::mem::take(&mut *work.borrow_mut()));
+            for work in parked {
+                // QuartzCore is still on the stack here. Only schedule a new
+                // native turn; never invalidate links or run callbacks in Drop.
+                work.schedule();
+            }
+        }
     }
 }
 
@@ -63,10 +75,13 @@ define_class!(
     impl DeferredMetalWork {
         #[unsafe(method(runDeferredMetalWork:))]
         fn run(&self, _object: Option<&NSObject>) {
+            #[cfg(any(test, feature = "test-support"))]
+            test_support::record(|observation| observation.deferred_work_attempts += 1);
             // A modal/nested event loop can run a timer before the outer Metal
-            // callback has returned. Keep ownership and retry on a later turn.
+            // callback returns. Park until that scope exits: reposting a zero-
+            // delay timer here would busy-poll for the whole nested event loop.
             if metal_update_in_progress() {
-                self.schedule();
+                PARKED_WORK.with(|work| work.borrow_mut().push(self.retain()));
                 return;
             }
             // A synchronous draw may have been queued before a later callback
@@ -90,7 +105,7 @@ impl DeferredMetalWork {
     fn schedule(&self) {
         // Unlike GPUI effect deferral, this returns to the native run loop.
         // Common modes also drain work during AppKit event tracking. The timer
-        // retains its target, and therefore the closure and any retired link.
+        // retains the work and closure; RETIRED_LINKS separately owns the links.
         unsafe {
             self.performSelector_withObject_afterDelay_inModes(
                 sel!(runDeferredMetalWork:),
@@ -243,6 +258,8 @@ fn invalidate(link: &CAMetalDisplayLink) {
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
+    use super::{MetalUpdateGuard, PARKED_WORK};
+    use objc2::MainThreadMarker;
     use std::cell::Cell;
 
     /// Content-free observations of real native source creation and callbacks.
@@ -254,6 +271,7 @@ pub mod test_support {
         pub invalidated_during_update: usize,
         pub deferred_invalidations: usize,
         pub pending_invalidations: usize,
+        pub deferred_work_attempts: usize,
     }
 
     thread_local! {
@@ -262,6 +280,20 @@ pub mod test_support {
 
     pub fn observation() -> Observation {
         OBSERVATION.get()
+    }
+
+    /// Exercise nested native run loops under the production update guard,
+    /// without depending on a GPU delivering another display-link update.
+    pub fn with_simulated_update<R>(
+        _main_thread: MainThreadMarker,
+        callback: impl FnOnce() -> R,
+    ) -> R {
+        let _update = MetalUpdateGuard::enter();
+        callback()
+    }
+
+    pub fn parked_work_count() -> usize {
+        PARKED_WORK.with(|work| work.borrow().len())
     }
 
     pub(super) fn record(update: impl FnOnce(&mut Observation)) {

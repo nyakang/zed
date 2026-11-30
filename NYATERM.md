@@ -1,5 +1,29 @@
 # NyaTerm fork notes
 
+## Park Metal work until the outermost update returns (2026-12-01)
+
+Review of #1252 found that the nested-run-loop guard reposted a zero-delay
+timer whenever a Metal update remained on the stack. A modal loop could keep
+that scope alive and turn retirement into busy polling. An early timer now
+retains its work in a thread-local waiting queue, without posting another timer.
+Only the outermost update guard drains that queue and schedules native work
+again. The guard never invalidates links or executes callbacks itself: QuartzCore
+is still on the stack at scope exit. Rust unwinding uses the same guard cleanup.
+
+The native lifecycle fixture now pumps the actual Foundation run loop inside
+two simulated update scopes using the production guard. It verifies that early
+work parks once, inner-scope exit does not reschedule it, further nested turns
+do not poll, outer-scope exit does not execute it synchronously, and the next
+native turn runs it exactly once. A caught Rust unwind also releases parked work.
+The simulated scope helper and attempt counter are available only for tests.
+
+Validation: scoped rustfmt and `git diff --check` pass. Rust 1.99.1 Apple-target
+checks of gpui_apple/gpui_macos including tests pass on x86_64 and aarch64, with
+test-support/runtime_shaders and the genuine generated shader source described
+below. These are type checks, not native execution. Native nested-loop and
+visible-window regressions still require macOS; the earlier Actions dispatch
+was rejected because Actions is disabled for this repository.
+
 ## Retire Metal links after native callback dispatch (2026-11-30)
 
 NyaTerm #1252's latest crash ends in QuartzCore
@@ -12,7 +36,7 @@ for the separate display-reconfiguration races in zed-industries/zed#66980.
 
 Track nested delegate updates per thread. Pause and detach retired delegates,
 retain their links, and invalidate on the main run loop outside all updates.
-Retry if a nested native loop fires early. Drain retired links before deferred
+Park work if a nested native loop fires early. Drain retired links before deferred
 work regardless of timer order. Outside an update, destruction stays immediate.
 Defer complete synchronous draws/restarts during an update: pausing alone does
 not permit CAMetalLayer::nextDrawable. Keep the renderer's attached restriction
