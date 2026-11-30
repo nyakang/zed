@@ -19,10 +19,18 @@ not permit CAMetalLayer::nextDrawable. Keep the renderer's attached restriction
 until stopping outside the update. Closing permanently stops frame delivery;
 callbacks must not restore themselves or restart a closed window.
 
-Validation so far: rustfmt on touched files and `git diff --check` pass.
-The Linux Apple-target check stopped at the missing `shaders.metallib` generated
-by the host-gated Apple build script; it is not a native build or runtime result.
-Native lifecycle validation is supplied separately and must pass on macOS.
+Validation: scoped rustfmt and `git diff --check` pass. On Linux, Rust 1.99.1
+checks of `gpui_apple` and `gpui_macos`, including tests with
+`gpui_macos/test-support,gpui_macos/runtime_shaders`, pass for both
+`x86_64-apple-darwin` and `aarch64-apple-darwin`. The host-gated build script
+initially omitted shader output. An external copy of that script, with only its
+host gate removed, generated the real cbindgen header and stitched shader source
+for these type checks. No placeholder shader, native linking, Metal compilation,
+or macOS execution is claimed. Existing Objective-C macro comma warnings remain.
+The native GitHub Actions dispatch was attempted and rejected with HTTP 422:
+`Actions has been disabled for this repository`, despite the permissions API
+reporting enabled. Native lifecycle validation remains required, particularly
+on the reported macOS 14.8.9 Intel machine.
 
 The harness-free `metal_display_link_lifecycle` fixture opens visible windows,
 requires observed Metal delegate callbacks, and repeats render/effect deferral,
