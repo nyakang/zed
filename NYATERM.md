@@ -24,6 +24,16 @@ The Linux Apple-target check stopped at the missing `shaders.metallib` generated
 by the host-gated Apple build script; it is not a native build or runtime result.
 Native lifecycle validation is supplied separately and must pass on macOS.
 
+The harness-free `metal_display_link_lifecycle` fixture opens visible windows,
+requires observed Metal delegate callbacks, and repeats render/effect deferral,
+on-next-frame self-close, cross-window close, reentrant synchronous draw followed
+by close, and outside-callback close 100 times each. It checks native view release,
+one invalidation per source, no invalidation during updates, no pending retired
+links, and no late callbacks/restarts. Unsupported/headless runs fail explicitly.
+The dedicated workflow runs Apple compilation, the nested/unwind guard test,
+this fixture and the existing accessibility/KVO fixture on Intel and ARM macOS.
+The hidden-window accessibility fixture remains separate evidence only.
+
 ## Correct the initial #1252 patch (2026-11-30)
 
 Revision 2d9ebf2051 moved frame-source teardown ahead of `renderer.destroy`,

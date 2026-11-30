@@ -1,0 +1,32 @@
+name: NyaTerm Metal lifecycle
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/1252-metal-lifecycle]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Apple implementation and native fixtures
+        run: cargo check -p gpui_apple -p gpui_macos --tests --features gpui_macos/test-support
+      - name: Metal dispatch scope regression
+        run: cargo test -p gpui_apple --lib nested_updates_and_unwinding_restore_the_dispatch_depth
+      - name: Visible windows and real display-link callbacks
+        timeout-minutes: 10
+        run: cargo test -p gpui_macos --features test-support --test metal_display_link_lifecycle
+      - name: Accessibility and KVO lifecycle
+        timeout-minutes: 10
+        run: |
+          cargo test -p gpui_macos --test accessibility_lifecycle
+          cargo test -p gpui_macos --test accessibility_lifecycle -- --disabled
