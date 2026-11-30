@@ -34,6 +34,12 @@ The dedicated workflow runs Apple compilation, the nested/unwind guard test,
 this fixture and the existing accessibility/KVO fixture on Intel and ARM macOS.
 The hidden-window accessibility fixture remains separate evidence only.
 
+The dispatch guard also outlives the delegate's final release, since destroying
+callback captures can retire another link. Apple-target Rust checks include the
+native fixtures; they exposed a pre-existing accessibility fixture error: `alloc`
+must return `Allocated<AnyObject>` for objc2's retained `initWithFrame` result.
+That fixture also now clears the element arena after its explicit draw.
+
 ## Correct the initial #1252 patch (2026-11-30)
 
 Revision 2d9ebf2051 moved frame-source teardown ahead of `renderer.destroy`,

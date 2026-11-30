@@ -125,9 +125,11 @@ define_class!(
     unsafe impl CAMetalDisplayLinkDelegate for MetalDisplayLinkDelegate {
         #[unsafe(method(metalDisplayLink:needsUpdate:))]
         fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            // The callback may destroy its frame source, releasing our owner's retain.
-            let delegate = self.retain();
+            // The callback may destroy its frame source, releasing our owner's
+            // retain. Keep the update scope through the delegate's final release:
+            // destroying captured values may retire other links as well.
             let _update = MetalUpdateGuard::enter();
+            let delegate = self.retain();
             #[cfg(any(test, feature = "test-support"))]
             test_support::record(|observation| observation.callbacks += 1);
             (delegate.ivars().callback)(update);
