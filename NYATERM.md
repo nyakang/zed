@@ -1,5 +1,29 @@
 # NyaTerm fork notes
 
+## Retire Metal links after native callback dispatch (2026-11-30)
+
+NyaTerm #1252's latest crash ends in QuartzCore
+`MetalLinkItem::needs_update_link` / `DisplayLink::dispatch_items`. Closing a
+window from GPUI's render/effect cycle can invalidate its CAMetalDisplayLink
+while QuartzCore is still dispatching it. GPUI's `window.defer` does not leave
+that native callback. This matches the reproduction in
+https://github.com/MurkyTheMurloc/gpui-fast/pull/13; it does not establish a fix
+for the separate display-reconfiguration races in zed-industries/zed#66980.
+
+Track nested delegate updates per thread. Pause and detach retired delegates,
+retain their links, and invalidate on the main run loop outside all updates.
+Retry if a nested native loop fires early. Drain retired links before deferred
+work regardless of timer order. Outside an update, destruction stays immediate.
+Defer complete synchronous draws/restarts during an update: pausing alone does
+not permit CAMetalLayer::nextDrawable. Keep the renderer's attached restriction
+until stopping outside the update. Closing permanently stops frame delivery;
+callbacks must not restore themselves or restart a closed window.
+
+Validation so far: rustfmt on touched files and `git diff --check` pass.
+The Linux Apple-target check stopped at the missing `shaders.metallib` generated
+by the host-gated Apple build script; it is not a native build or runtime result.
+Native lifecycle validation is supplied separately and must pass on macOS.
+
 ## Correct the initial #1252 patch (2026-11-30)
 
 Revision 2d9ebf2051 moved frame-source teardown ahead of `renderer.destroy`,

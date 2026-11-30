@@ -27,7 +27,9 @@ use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
-use gpui_apple::display_link::MetalFrameSource;
+use gpui_apple::display_link::{
+    MetalFrameSource, defer_after_metal_update, metal_update_in_progress,
+};
 use gpui_util::ResultExt;
 use objc2::{
     AnyThread, MainThreadMarker, Message, class, msg_send,
@@ -952,6 +954,21 @@ impl MacWindowState {
     /// `window_state` is the handle this state lives in; a Metal link holds it
     /// weakly to deliver frames.
     fn start_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if metal_update_in_progress() && matches!(self.frame_source, FrameSource::Metal(_)) {
+            let state = Rc::downgrade(window_state);
+            defer_after_metal_update(
+                crate::main_thread_marker().expect("macOS windows require the main thread"),
+                move || {
+                    if let Some(state) = state.upgrade() {
+                        state.lock().start_display_link(&state);
+                    }
+                },
+            );
+            return;
+        }
         self.stop_display_link();
         if !self
             .native_window()
@@ -997,15 +1014,24 @@ impl MacWindowState {
         match &mut self.frame_source {
             FrameSource::Metal(metal_frames) => {
                 if metal_frames.is_attached() {
-                    // Detach the link rather than pause it, so that a synchronous
-                    // draw can use the layer's `nextDrawable`.
                     metal_frames.replace(None);
+                }
+                // During a Metal callback the retired link still owns this
+                // layer. Keep the renderer from using nextDrawable until the
+                // deferred synchronous draw/restart stops it outside the update.
+                if !metal_update_in_progress() {
                     self.renderer.set_display_link_attached(false);
                 }
             }
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::DisplayLink(None) => {}
         }
+    }
+
+    fn stop_frames_for_close(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.request_frame_callback.take();
+        self.stop_display_link();
     }
 
     fn is_maximized(&self) -> bool {
@@ -1545,6 +1571,7 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        this.stop_frames_for_close();
         this.pointer_lock.take();
         // The `GPUIView` (and with it this state) can outlive the GPUI window until AppKit
         // finishes closing it. Accessibility queries arriving in the meantime fall back to
@@ -1554,9 +1581,8 @@ impl Drop for MacWindow {
         let window = this.native_window;
         let hidden_cursor = this.hidden_cursor;
         let modal_session = this.modal_session.take();
-        match &mut this.frame_source {
-            FrameSource::Metal(metal_frames) => metal_frames.replace(None),
-            FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
+        if let FrameSource::DisplayLink(frame_source) = &mut this.frame_source {
+            drop(frame_source.take());
         }
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
@@ -3670,21 +3696,8 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(RequestFrameOptions {
-                    signal_at,
-                    signal_source: FrameRequestSource::NativeCallback,
-                    ..Default::default()
-                });
-
-                let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link(&window_state);
-            }
+            drop(lock);
+            request_synchronous_frame(&window_state, signal_at);
         } else {
             lock.activated_least_once = true;
         }
@@ -3732,7 +3745,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
         let (close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
-            lock.closed.store(true, Ordering::Release);
+            lock.stop_frames_for_close();
             (
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
@@ -3803,7 +3816,32 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
+    request_synchronous_frame(&window_state, signal_at);
+}
+
+fn request_synchronous_frame(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    signal_at: Option<scheduler::Instant>,
+) {
+    // A paused/retired CAMetalDisplayLink still owns the layer's drawables
+    // until it is invalidated. Defer the entire synchronous draw, not only
+    // invalidation, when native notifications re-enter a Metal update.
+    if metal_update_in_progress() {
+        let state = Rc::downgrade(window_state);
+        defer_after_metal_update(
+            crate::main_thread_marker().expect("macOS windows require the main thread"),
+            move || {
+                if let Some(state) = state.upgrade() {
+                    request_synchronous_frame(&state, signal_at);
+                }
+            },
+        );
+        return;
+    }
     let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(mut callback) = lock.request_frame_callback.take() {
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
@@ -3815,11 +3853,14 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         });
 
         let mut lock = window_state.lock();
+        if lock.closed.load(Ordering::Acquire) {
+            return;
+        }
         lock.request_frame_callback = Some(callback);
         lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link(&window_state);
+        lock.start_display_link(window_state);
         drop(lock);
-        native_views::check_pointer_after_frame(&window_state);
+        native_views::check_pointer_after_frame(window_state);
     }
 }
 
@@ -3843,7 +3884,12 @@ extern "C" fn step(view: *mut c_void) {
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        if lock.closed.load(Ordering::Acquire) {
+            return;
+        }
+        lock.request_frame_callback = Some(callback);
+        drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
 }
@@ -3870,10 +3916,13 @@ fn metal_frame(
         ..Default::default()
     });
     let mut lock = window_state.lock();
-    lock.request_frame_callback = Some(callback);
     // A frame with nothing to draw leaves its drawable unused; releasing it
     // lets the link hand it out again.
     let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
+    if lock.closed.load(Ordering::Acquire) {
+        return;
+    }
+    lock.request_frame_callback = Some(callback);
     metal_frames.end_frame(used_drawable);
     drop(lock);
     native_views::check_pointer_after_frame(window_state);

@@ -2,11 +2,112 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::{AnyClass, ProtocolObject},
+    sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
+use objc2_foundation::{
+    NSArray, NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol, NSRunLoop,
+    NSRunLoopCommonModes,
+};
 use objc2_quartz_core::{
     CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
 };
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    // QuartzCore dispatches multiple windows' links in one pass. Closing another
+    // window from an update is just as unsafe as invalidating the current link.
+    static UPDATE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static RETIRED_LINKS: RefCell<Vec<Retained<CAMetalDisplayLink>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct MetalUpdateGuard;
+
+impl MetalUpdateGuard {
+    fn enter() -> Self {
+        UPDATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for MetalUpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+/// Whether this thread is inside any Metal display-link delegate update.
+pub fn metal_update_in_progress() -> bool {
+    UPDATE_DEPTH.with(|depth| depth.get() != 0)
+}
+
+struct DeferredMetalWorkIvars {
+    callback: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements. All scheduling and
+    // callbacks stay on the main run loop, enforced by MainThreadOnly.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DeferredMetalWorkIvars]
+    struct DeferredMetalWork;
+
+    unsafe impl NSObjectProtocol for DeferredMetalWork {}
+
+    impl DeferredMetalWork {
+        #[unsafe(method(runDeferredMetalWork:))]
+        fn run(&self, _object: Option<&NSObject>) {
+            // A modal/nested event loop can run a timer before the outer Metal
+            // callback has returned. Keep ownership and retry on a later turn.
+            if metal_update_in_progress() {
+                self.schedule();
+                return;
+            }
+            // A synchronous draw may have been queued before a later callback
+            // retired its layer's link. Drain all retirements before any work,
+            // independently of the order AppKit fires the scheduled timers.
+            let retired = RETIRED_LINKS.with(|links| std::mem::take(&mut *links.borrow_mut()));
+            for link in retired {
+                invalidate(&link);
+                #[cfg(any(test, feature = "test-support"))]
+                test_support::record(|observation| observation.pending_invalidations -= 1);
+            }
+            let callback = self.ivars().callback.borrow_mut().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+);
+
+impl DeferredMetalWork {
+    fn schedule(&self) {
+        // Unlike GPUI effect deferral, this returns to the native run loop.
+        // Common modes also drain work during AppKit event tracking. The timer
+        // retains its target, and therefore the closure and any retired link.
+        unsafe {
+            self.performSelector_withObject_afterDelay_inModes(
+                sel!(runDeferredMetalWork:),
+                None,
+                0.0,
+                &NSArray::from_slice(&[NSRunLoopCommonModes]),
+            );
+        }
+    }
+}
+
+/// Run work on a later native run-loop turn outside all Metal update callbacks.
+///
+/// Use this for synchronous layer operations that must follow a retired link's
+/// invalidation. Merely pausing a link does not permit `nextDrawable` on its layer.
+pub fn defer_after_metal_update(main_thread: MainThreadMarker, callback: impl FnOnce() + 'static) {
+    let work = DeferredMetalWork::alloc(main_thread).set_ivars(DeferredMetalWorkIvars {
+        callback: RefCell::new(Some(Box::new(callback))),
+    });
+    // SAFETY: NSObject's init is its designated initializer.
+    let work: Retained<DeferredMetalWork> = unsafe { msg_send![super(work), init] };
+    work.schedule();
+}
 
 struct MetalDisplayLinkDelegateIvars {
     callback: Box<dyn Fn(&CAMetalDisplayLinkUpdate)>,
@@ -26,6 +127,9 @@ define_class!(
         fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
             // The callback may destroy its frame source, releasing our owner's retain.
             let delegate = self.retain();
+            let _update = MetalUpdateGuard::enter();
+            #[cfg(any(test, feature = "test-support"))]
+            test_support::record(|observation| observation.callbacks += 1);
             (delegate.ivars().callback)(update);
         }
     }
@@ -80,6 +184,8 @@ impl MetalFrameSource {
         // SAFETY: the retained marker confines the source to the main thread,
         // and the main run loop outlives the source.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record(|observation| observation.created += 1);
         Some(Self {
             link,
             _delegate: delegate,
@@ -99,6 +205,80 @@ impl MetalFrameSource {
 
 impl Drop for MetalFrameSource {
     fn drop(&mut self) {
-        self.link.invalidate();
+        if !metal_update_in_progress() {
+            invalidate(&self.link);
+            return;
+        }
+        // invalidate() clears QuartzCore's MetalLinkItem while dispatch_items
+        // still uses it after our delegate returns (NyaTerm #1252). Retaining
+        // only the delegate or layer does not protect that internal item.
+        self.link.setPaused(true);
+        self.link.setDelegate(None);
+        RETIRED_LINKS.with(|links| links.borrow_mut().push(self.link.clone()));
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record(|observation| {
+            observation.pending_invalidations += 1;
+            observation.deferred_invalidations += 1;
+        });
+        defer_after_metal_update(self._main_thread, || {});
+    }
+}
+
+fn invalidate(link: &CAMetalDisplayLink) {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::record(|observation| {
+        observation.invalidated += 1;
+        observation.invalidated_during_update += usize::from(metal_update_in_progress());
+    });
+    link.invalidate();
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::cell::Cell;
+
+    /// Content-free observations of real native source creation and callbacks.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Observation {
+        pub created: usize,
+        pub callbacks: usize,
+        pub invalidated: usize,
+        pub invalidated_during_update: usize,
+        pub deferred_invalidations: usize,
+        pub pending_invalidations: usize,
+    }
+
+    thread_local! {
+        static OBSERVATION: Cell<Observation> = Cell::new(Observation::default());
+    }
+
+    pub fn observation() -> Observation {
+        OBSERVATION.get()
+    }
+
+    pub(super) fn record(update: impl FnOnce(&mut Observation)) {
+        let mut observation = OBSERVATION.get();
+        update(&mut observation);
+        OBSERVATION.set(observation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MetalUpdateGuard, metal_update_in_progress};
+
+    #[test]
+    fn nested_updates_and_unwinding_restore_the_dispatch_depth() {
+        assert!(!metal_update_in_progress());
+        let outer = MetalUpdateGuard::enter();
+        assert!(metal_update_in_progress());
+        let result = std::panic::catch_unwind(|| {
+            let _inner = MetalUpdateGuard::enter();
+            panic!("exercise unwinding outside the Objective-C boundary");
+        });
+        assert!(result.is_err());
+        assert!(metal_update_in_progress());
+        drop(outer);
+        assert!(!metal_update_in_progress());
     }
 }
