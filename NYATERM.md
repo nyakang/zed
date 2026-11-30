@@ -1,19 +1,16 @@
 # NyaTerm fork notes
 
-## Invalidate Metal display links before renderer teardown (2026-11-30)
+## Correct the initial #1252 patch (2026-11-30)
 
-NyaTerm #1252 supplied a macOS 14.8.9 Intel crash report whose main thread
-faulted in `CA::Display::MetalLinkItem::needs_update_link` while a connection
-editor child window closed. Tear down each window's frame source before its
-renderer so `CAMetalDisplayLink::invalidate` runs while the associated
-`CAMetalLayer` is still valid. This preserves the macOS 14+ Metal pacing path
-and the older shared `CVDisplayLink` path; no architecture or OS fallback is
-introduced.
+Revision 2d9ebf2051 moved frame-source teardown ahead of `renderer.destroy`,
+but the Metal renderer's `destroy` is empty. That change did not establish a
+fix for the reported QuartzCore crash. Restore the previous order and the
+20-iteration accessibility fixture: its hidden windows never start a Metal
+display link, so increasing its iterations did not test this failure.
 
-The native lifecycle regression now creates, draws, closes and drains the main
-run loop for 100 real windows per accessibility mode, covering queued QuartzCore
-work as well as view and KVO release. Native macOS 14 Intel runtime validation
-remains required; non-macOS checks cannot reproduce QuartzCore teardown.
+The earlier Linux `cargo check -p gpui_macos -p gpui_apple --tests` excluded
+the Apple implementations through crate-level cfg. It is not native validation.
+Correction validation: `git diff --check`; no macOS runtime result is claimed.
 
 ## Native child activity on Windows (2026-11-29)
 

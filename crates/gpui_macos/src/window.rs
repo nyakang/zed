@@ -1550,17 +1550,14 @@ impl Drop for MacWindow {
         // finishes closing it. Accessibility queries arriving in the meantime fall back to
         // `NSView`'s defaults instead of serving a tree for a window GPUI no longer updates.
         this.accesskit.take();
-        // A CAMetalDisplayLink retains QuartzCore work for its CAMetalLayer. Invalidate the
-        // frame source before destroying the renderer and its layer so a queued MetalLinkItem
-        // cannot observe partially torn-down layer state while the main run loop drains.
-        match &mut this.frame_source {
-            FrameSource::Metal(metal_frames) => metal_frames.replace(None),
-            FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
-        }
         this.renderer.destroy();
         let window = this.native_window;
         let hidden_cursor = this.hidden_cursor;
         let modal_session = this.modal_session.take();
+        match &mut this.frame_source {
+            FrameSource::Metal(metal_frames) => metal_frames.replace(None),
+            FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
+        }
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }

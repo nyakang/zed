@@ -27,8 +27,6 @@ mod native {
         static OBSERVATIONS: Cell<usize> = const { Cell::new(0) };
     }
 
-    const WINDOW_ITERATIONS: usize = 100;
-
     struct Prompt {
         focus: FocusHandle,
     }
@@ -103,7 +101,7 @@ mod native {
                     msg_send![builder.register(), new]
                 };
                 let key = NSString::from_str("hidden");
-                for iteration in 0..WINDOW_ITERATIONS {
+                for iteration in 0..20 {
                     let (handle, view, content) = autoreleasepool(|_| cx.update(|cx| {
                         let handle = cx.open_window(WindowOptions {
                             show: false,
@@ -174,8 +172,6 @@ mod native {
                         Weak::from_retained(view)
                     }).collect::<Vec<_>>());
                     drop(views);
-                    // Keep pumping the native run loop after GPUI has released the window. This
-                    // also lets QuartzCore drain any CAMetalDisplayLink work queued before close.
                     for _ in 0..100 {
                         cx.background_executor().timer(Duration::from_millis(20)).await;
                         if weak_views.iter().all(|view| view.load().is_none()) {
@@ -184,9 +180,7 @@ mod native {
                     }
                     assert!(weak_views.iter().all(|view| view.load().is_none()), "closed views must be released");
                 }
-                println!(
-                    "accessibility lifecycle: {WINDOW_ITERATIONS} native windows passed (disabled={disabled})"
-                );
+                println!("accessibility lifecycle: 20 native windows passed (disabled={disabled})");
                 cx.update(|cx| cx.quit());
             }).detach();
         });
