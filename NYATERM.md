@@ -18,6 +18,8 @@ Defer complete synchronous draws/restarts during an update: pausing alone does
 not permit CAMetalLayer::nextDrawable. Keep the renderer's attached restriction
 until stopping outside the update. Closing permanently stops frame delivery;
 callbacks must not restore themselves or restart a closed window.
+Layer work also waits while any retired links remain queued after the delegate
+returns, since AppKit may request a synchronous draw before the timer drains them.
 
 Validation: scoped rustfmt and `git diff --check` pass. On Linux, Rust 1.99.1
 checks of `gpui_apple` and `gpui_macos`, including tests with

@@ -28,7 +28,7 @@ use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
 use gpui_apple::display_link::{
-    MetalFrameSource, defer_after_metal_update, metal_update_in_progress,
+    MetalFrameSource, defer_after_metal_update, metal_layer_work_requires_deferral,
 };
 use gpui_util::ResultExt;
 use objc2::{
@@ -957,7 +957,9 @@ impl MacWindowState {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if metal_update_in_progress() && matches!(self.frame_source, FrameSource::Metal(_)) {
+        if metal_layer_work_requires_deferral()
+            && matches!(self.frame_source, FrameSource::Metal(_))
+        {
             let state = Rc::downgrade(window_state);
             defer_after_metal_update(
                 crate::main_thread_marker().expect("macOS windows require the main thread"),
@@ -1019,7 +1021,7 @@ impl MacWindowState {
                 // During a Metal callback the retired link still owns this
                 // layer. Keep the renderer from using nextDrawable until the
                 // deferred synchronous draw/restart stops it outside the update.
-                if !metal_update_in_progress() {
+                if !metal_layer_work_requires_deferral() {
                     self.renderer.set_display_link_attached(false);
                 }
             }
@@ -3826,7 +3828,7 @@ fn request_synchronous_frame(
     // A paused/retired CAMetalDisplayLink still owns the layer's drawables
     // until it is invalidated. Defer the entire synchronous draw, not only
     // invalidation, when native notifications re-enter a Metal update.
-    if metal_update_in_progress() {
+    if metal_layer_work_requires_deferral() {
         let state = Rc::downgrade(window_state);
         defer_after_metal_update(
             crate::main_thread_marker().expect("macOS windows require the main thread"),

@@ -40,6 +40,12 @@ pub fn metal_update_in_progress() -> bool {
     UPDATE_DEPTH.with(|depth| depth.get() != 0)
 }
 
+/// Whether layer drawing/restarting must wait for native dispatch and retirement.
+/// AppKit can request a draw after a delegate returns but before our timer runs.
+pub fn metal_layer_work_requires_deferral() -> bool {
+    metal_update_in_progress() || RETIRED_LINKS.with(|links| !links.borrow().is_empty())
+}
+
 struct DeferredMetalWorkIvars {
     callback: RefCell<Option<Box<dyn FnOnce()>>>,
 }
